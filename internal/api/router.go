@@ -1,7 +1,6 @@
 package api
 
 import (
-	"io"
 	"net/http"
 	"strconv"
 
@@ -127,9 +126,9 @@ func NewRouter(d Dependencies) *gin.Engine {
 
 	// Signed payment webhook (no JWT; authenticated via HMAC X-Signature)
 	apiGroup.POST("/payments/webhook", func(c *gin.Context) {
-		rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
-		if err != nil {
-			WriteError(c, domain.NewAppError(http.StatusBadRequest, "VALIDATION_ERROR", "failed to read webhook body"))
+		rawBody, readErr := readBody(c)
+		if readErr != nil {
+			WriteError(c, readErr)
 			return
 		}
 		sigHeader := c.GetHeader("X-Signature")

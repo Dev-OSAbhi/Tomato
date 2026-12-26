@@ -662,9 +662,6 @@ func (s *Service) ProcessPaymentWebhook(
 	if payStatus == string(domain.PaymentPaid) {
 		return nil, domain.NewAppError(409, "ORDER_ALREADY_PAID", "order payment has already succeeded")
 	}
-	if status == string(domain.StatusCancelled) {
-		return nil, domain.NewAppError(409, "ORDER_CANCELLED", "cannot apply payment to a cancelled order")
-	}
 	if evt.Data.Amount != total {
 		return nil, domain.NewAppError(400, "PAYMENT_AMOUNT_MISMATCH", "payment amount does not match order total", map[string]any{
 			"expected_total": total,
@@ -685,9 +682,17 @@ func (s *Service) ProcessPaymentWebhook(
 
 	now := time.Now().UTC()
 	newVersion := version + 1
+	paymentStatus := domain.PaymentPaid
+	if status == string(domain.StatusCancelled) {
+		paymentStatus = domain.PaymentRefundPending
+		if _, err := tx.Exec(ctx, `INSERT INTO refunds (id, order_id, refund_operation_id, amount, status, reason, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, 'PENDING', 'Payment received after cancellation', $5, $5)`, uuid.NewString(), evt.Data.OrderID, uuid.NewString(), total, now); err != nil {
+			return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to record refund obligation")
+		}
+	}
 	if _, err := tx.Exec(ctx,
-		`UPDATE orders SET payment_status = 'PAID', paid_at = $2, version = $3, updated_at = $2 WHERE id = $1`,
-		evt.Data.OrderID, now, newVersion,
+		`UPDATE orders SET payment_status = $4, paid_at = $2, version = $3, updated_at = $2 WHERE id = $1`,
+		evt.Data.OrderID, now, newVersion, paymentStatus,
 	); err != nil {
 		return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to mark order paid")
 	}
@@ -696,7 +701,7 @@ func (s *Service) ProcessPaymentWebhook(
 		"order_id":          evt.Data.OrderID,
 		"provider_event_id": evt.ID,
 		"amount":            evt.Data.Amount,
-		"payment_status":    domain.PaymentPaid,
+		"payment_status":    paymentStatus,
 	})
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO order_events (event_id, order_id, order_version, event_type, payload)

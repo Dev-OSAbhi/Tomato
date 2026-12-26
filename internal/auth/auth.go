@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -65,7 +66,7 @@ func VerifyToken(secret, tokenStr string) (*Actor, error) {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return []byte(secret), nil
-	})
+	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithExpirationRequired())
 	if err != nil {
 		return nil, err
 	}
@@ -207,8 +208,11 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (*AuthResult, 
 	if len(in.Password) < 6 {
 		return nil, domain.NewAppError(400, "VALIDATION_ERROR", "password must be at least 6 characters")
 	}
+	if in.Role == string(domain.RoleAdmin) {
+		return nil, domain.NewAppError(403, "FORBIDDEN", "admin accounts require operator provisioning")
+	}
 	if !domain.ValidRole(in.Role) {
-		return nil, domain.NewAppError(400, "VALIDATION_ERROR", "role must be one of customer, restaurant, rider, admin")
+		return nil, domain.NewAppError(400, "VALIDATION_ERROR", "role must be one of customer, restaurant, rider")
 	}
 	if in.Role == string(domain.RoleRestaurant) && !domain.ValidCoordinates(in.Lat, in.Lng) {
 		return nil, domain.NewAppError(400, "VALIDATION_ERROR", "valid restaurant lat and lng are required")
@@ -221,7 +225,10 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (*AuthResult, 
 		return nil, domain.NewAppError(400, "VALIDATION_ERROR", "rider capacity must be >= 1")
 	}
 
-	hash := hashPassword(in.Password)
+	hash, err := hashPassword(in.Password)
+	if err != nil {
+		return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to prepare account")
+	}
 	id := uuid.NewString()
 	email := strings.ToLower(strings.TrimSpace(in.Email))
 
@@ -309,6 +316,15 @@ func (s *Service) Login(ctx context.Context, email, password string) (*AuthResul
 		return nil, domain.NewAppError(401, "UNAUTHORIZED", "invalid email or password")
 	}
 
+	if !strings.HasPrefix(storedHash, passwordFormat) {
+		upgraded, err := hashPassword(password)
+		if err != nil {
+			return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to upgrade account")
+		}
+		if _, err := s.pool.Exec(ctx, `UPDATE users SET password_hash = $2 WHERE id = $1 AND password_hash = $3`, id, upgraded, storedHash); err != nil {
+			return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to upgrade account")
+		}
+	}
 	tok, err := IssueToken(s.jwtSecret, id, domain.Role(role), name, 24*time.Hour)
 	if err != nil {
 		return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to sign JWT")
@@ -487,15 +503,23 @@ func clampLng(lng float64) float64 {
 	return lng
 }
 
-func hashPassword(password string) string {
+const passwordFormat = "pbkdf2-sha256-600000:"
+
+func hashPassword(password string) (string, error) {
 	salt := make([]byte, 16)
-	_, _ = rand.Read(salt)
-	sum := sha256.Sum256(append(salt, []byte(password)...))
-	return hex.EncodeToString(salt) + ":" + hex.EncodeToString(sum[:])
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	key, err := pbkdf2.Key(sha256.New, password, salt, 600000, 32)
+	if err != nil {
+		return "", err
+	}
+	return passwordFormat + hex.EncodeToString(salt) + ":" + hex.EncodeToString(key), nil
 }
 
 func verifyPassword(password, stored string) bool {
-	parts := strings.SplitN(stored, ":", 2)
+	encoded, modern := strings.CutPrefix(stored, passwordFormat)
+	parts := strings.SplitN(encoded, ":", 2)
 	if len(parts) != 2 {
 		return false
 	}
@@ -506,6 +530,10 @@ func verifyPassword(password, stored string) bool {
 	expected, err := hex.DecodeString(parts[1])
 	if err != nil {
 		return false
+	}
+	if modern {
+		key, err := pbkdf2.Key(sha256.New, password, salt, 600000, 32)
+		return err == nil && subtle.ConstantTimeCompare(key, expected) == 1
 	}
 	sum := sha256.Sum256(append(salt, []byte(password)...))
 	return subtle.ConstantTimeCompare(sum[:], expected) == 1

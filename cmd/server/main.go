@@ -23,6 +23,12 @@ import (
 
 func main() {
 	cfg := config.Load()
+	if len(cfg.JWTSecret) < 32 || cfg.PaymentWebhookSecret == "" {
+		log.Fatal("set JWT_SECRET to at least 32 bytes and configure PAYMENT_WEBHOOK_SECRET")
+	}
+	if !cfg.EvalEnabled && cfg.PaymentWebhookSecret == "whsec_aiopen_r2_test" {
+		log.Fatal("configure a private PAYMENT_WEBHOOK_SECRET outside evaluation mode")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

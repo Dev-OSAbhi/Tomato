@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/Dev-OSAbhi/Tomato/internal/domain"
@@ -57,9 +56,6 @@ type Store struct {
 	rdb          *redis.Client
 	offlineAfter time.Duration
 	publisher    orders.EventPublisher
-
-	mu    sync.RWMutex
-	cache map[string]domain.RiderLocationSnapshot
 }
 
 // NewStore creates a rider location store (with optional Redis client).
@@ -69,7 +65,6 @@ func NewStore(pool *pgxpool.Pool, rdb *redis.Client, offlineAfter time.Duration,
 		rdb:          rdb,
 		offlineAfter: offlineAfter,
 		publisher:    publisher,
-		cache:        make(map[string]domain.RiderLocationSnapshot),
 	}
 }
 
@@ -91,7 +86,7 @@ func (s *Store) UpdateLocation(ctx context.Context, riderID string, in UpdateInp
 	sampleAt := now
 	if in.Timestamp != nil && !in.Timestamp.IsZero() {
 		ts := in.Timestamp.UTC()
-		if ts.After(now.Add(30 * time.Second)) {
+		if ts.After(now) {
 			ts = now
 		}
 		sampleAt = ts
@@ -102,25 +97,8 @@ func (s *Store) UpdateLocation(ctx context.Context, riderID string, in UpdateInp
 		speed = 6.1
 	}
 
-	// Fast in-memory check for out-of-order samples before touching DB.
-	s.mu.RLock()
-	prev, hasPrev := s.cache[riderID]
-	s.mu.RUnlock()
-	if hasPrev && sampleAt.Before(prev.AsOf) {
-		return &UpdateResult{
-			RiderID:    riderID,
-			Accepted:   false,
-			Reason:     "stale_out_of_order_sample",
-			IsOnline:   now.Sub(prev.AsOf) <= s.offlineAfter,
-			Lat:        prev.Lat,
-			Lng:        prev.Lng,
-			LastSeenAt: prev.AsOf,
-		}, nil
-	}
+	isOnline := now.Sub(sampleAt) < s.offlineAfter
 
-	isOnline := now.Sub(sampleAt) <= s.offlineAfter
-
-	// Verify rider exists only if not already cached; rider_locations is separate from riders capacity rows.
 	var updated bool
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO rider_locations (rider_id, lat, lng, speed_mps, heading, sample_at, last_seen_at, is_online, updated_at)
@@ -135,39 +113,23 @@ func (s *Store) UpdateLocation(ctx context.Context, riderID string, in UpdateInp
 		    last_seen_at = EXCLUDED.last_seen_at,
 		    is_online = EXCLUDED.is_online,
 		    updated_at = EXCLUDED.updated_at
-		WHERE rider_locations.sample_at <= EXCLUDED.sample_at
+		WHERE rider_locations.sample_at < EXCLUDED.sample_at
 		RETURNING TRUE
 	`, riderID, in.Lat, in.Lng, speed, in.Heading, sampleAt, isOnline, now).Scan(&updated)
 
 	if errors.Is(err, pgx.ErrNoRows) {
-		// Either rider doesn't exist or DB already had a newer sample_at.
-		var exists bool
-		_ = s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM riders WHERE id = $1)`, riderID).Scan(&exists)
-		if !exists {
+		latest, online, readErr := s.GetRiderLocation(ctx, riderID)
+		if errors.Is(readErr, pgx.ErrNoRows) {
 			return nil, domain.NewAppError(404, "RIDER_NOT_FOUND", "rider not found")
 		}
-		return &UpdateResult{
-			RiderID:    riderID,
-			Accepted:   false,
-			Reason:     "stale_out_of_order_sample",
-			IsOnline:   isOnline,
-			Lat:        prev.Lat,
-			Lng:        prev.Lng,
-			LastSeenAt: sampleAt,
-		}, nil
+		if readErr != nil {
+			return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to read latest rider location")
+		}
+		return &UpdateResult{RiderID: riderID, Reason: "stale_out_of_order_sample", IsOnline: online,
+			Lat: latest.Lat, Lng: latest.Lng, LastSeenAt: latest.AsOf}, nil
 	} else if err != nil {
 		return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to persist rider location")
 	}
-
-	s.mu.Lock()
-	s.cache[riderID] = domain.RiderLocationSnapshot{
-		Lat:      in.Lat,
-		Lng:      in.Lng,
-		SpeedMps: speed,
-		Heading:  in.Heading,
-		AsOf:     sampleAt,
-	}
-	s.mu.Unlock()
 
 	if s.rdb != nil {
 		pipe := s.rdb.Pipeline()
@@ -276,7 +238,7 @@ func (s *Store) GetRiderLocation(ctx context.Context, riderID string) (*domain.R
 	if err != nil {
 		return nil, false, err
 	}
-	fresh := isOnline && time.Since(lastSeen) <= s.offlineAfter
+	fresh := isOnline && time.Since(lastSeen) < s.offlineAfter
 	return &domain.RiderLocationSnapshot{
 		Lat:      lat,
 		Lng:      lng,
@@ -292,7 +254,7 @@ func (s *Store) SweepOfflineRiders(ctx context.Context) (int, error) {
 	rows, err := s.pool.Query(ctx, `
 		UPDATE rider_locations
 		SET is_online = FALSE, updated_at = NOW()
-		WHERE is_online = TRUE AND last_seen_at < $1
+		WHERE is_online = TRUE AND last_seen_at <= $1
 		RETURNING rider_id::text, lat, lng, last_seen_at
 	`, cutoff)
 	if err != nil {
@@ -372,24 +334,6 @@ func (s *Store) FindNearestCandidates(
 	}
 	lngDelta := radiusKm / (111.0 * math.Abs(cosLat))
 
-	// Optional Redis GEO fast pre-filter if Redis is configured.
-	var redisIDs []string
-	if s.rdb != nil {
-		locs, err := s.rdb.GeoSearch(ctx, redisGeoKey, &redis.GeoSearchQuery{
-			Longitude:  restLng,
-			Latitude:   restLat,
-			Radius:     radiusKm,
-			RadiusUnit: "km",
-			Sort:       "ASC",
-			Count:      50,
-		}).Result()
-		if err == nil && len(locs) > 0 {
-			redisIDs = locs
-		}
-	}
-
-	_ = redisIDs // Authoritative slot availability & freshness are always verified against PostgreSQL.
-
 	rows, err := s.pool.Query(ctx, `
 		SELECT
 			r.id::text,
@@ -406,7 +350,7 @@ func (s *Store) FindNearestCandidates(
 		FROM rider_locations rl
 		JOIN riders r ON r.id = rl.rider_id
 		WHERE rl.is_online = TRUE
-		  AND rl.last_seen_at >= $1
+		  AND rl.last_seen_at > $1
 		  AND rl.lat BETWEEN $2 AND $3
 		  AND rl.lng BETWEEN $4 AND $5
 	`, cutoff, restLat-latDelta, restLat+latDelta, restLng-lngDelta, restLng+lngDelta)

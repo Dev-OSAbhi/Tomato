@@ -56,18 +56,27 @@ func setupHarness(t *testing.T, offerTimeout time.Duration, rateLimit bool) *tes
 	ctx := context.Background()
 	pool, err := db.Connect(ctx, dsn)
 	if err != nil {
-		t.Skipf("skipping integration test (postgres unavailable at %s): %v", dsn, err)
+		if os.Getenv("TEST_DATABASE_URL") != "" {
+			t.Fatal("configured integration database is unavailable")
+		}
+		t.Skip("local integration database unavailable")
 	}
-	require.NoError(t, db.Migrate(ctx, pool))
-
-	// Clean slate between integration test runs
-	_, err = pool.Exec(ctx, `
-		TRUNCATE TABLE operation_receipts, order_events, dispatch_jobs, dispatch_claims,
-		               refunds, payment_events, idempotency_keys, orders,
-		               rider_locations, riders, restaurants, users
-		RESTART IDENTITY CASCADE
-	`)
+	// Give each test an isolated namespace even when the DSN points at a populated database.
+	adminPool := pool
+	schema := "test_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	_, err = adminPool.Exec(ctx, "CREATE SCHEMA "+schema)
 	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := adminPool.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE")
+		require.NoError(t, err)
+		adminPool.Close()
+	})
+	poolConfig := adminPool.Config()
+	poolConfig.ConnConfig.RuntimeParams["search_path"] = schema
+	pool, err = pgxpool.NewWithConfig(ctx, poolConfig)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+	require.NoError(t, db.Migrate(ctx, pool))
 
 	gin.SetMode(gin.TestMode)
 	cfg := config.Config{
@@ -112,7 +121,6 @@ func setupHarness(t *testing.T, offerTimeout time.Duration, rateLimit bool) *tes
 	srv := httptest.NewServer(router)
 	t.Cleanup(func() {
 		srv.Close()
-		pool.Close()
 	})
 
 	return &testHarness{
@@ -175,6 +183,28 @@ func TestEndToEndLifecycleContractsAndSSE(t *testing.T) {
 	resp, raw = doReq(t, http.MethodGet, h.server.URL+"/openapi.json", "", nil, nil)
 	require.Equal(t, 200, resp.StatusCode)
 	require.Contains(t, string(raw), "/api/orders")
+
+	resp, _ = doReq(t, http.MethodPost, h.server.URL+"/api/auth/register", "", nil, map[string]any{
+		"name": "Operator", "email": "operator@example.com", "password": "test-password", "role": "admin",
+	})
+	require.Equal(t, http.StatusForbidden, resp.StatusCode)
+
+	account := map[string]any{"name": "Customer", "email": "login@example.com", "password": "test-password", "role": "customer"}
+	resp, _ = doReq(t, http.MethodPost, h.server.URL+"/api/auth/register", "", nil, account)
+	require.Equal(t, 201, resp.StatusCode)
+	credentials := map[string]any{"email": account["email"], "password": account["password"]}
+	resp, _ = doReq(t, http.MethodPost, h.server.URL+"/api/auth/login", "", nil, credentials)
+	require.Equal(t, 200, resp.StatusCode)
+	salt := []byte("legacy-test-salt")
+	digest := sha256.Sum256(append(salt, []byte("test-password")...))
+	legacy := fmt.Sprintf("%x:%x", salt, digest)
+	_, upgradeErr := h.pool.Exec(t.Context(), `UPDATE users SET password_hash = $1 WHERE email = $2`, legacy, account["email"])
+	require.NoError(t, upgradeErr)
+	resp, _ = doReq(t, http.MethodPost, h.server.URL+"/api/auth/login", "", nil, credentials)
+	require.Equal(t, 200, resp.StatusCode)
+	var upgraded string
+	require.NoError(t, h.pool.QueryRow(t.Context(), `SELECT password_hash FROM users WHERE email=$1`, account["email"]).Scan(&upgraded))
+	require.True(t, strings.HasPrefix(upgraded, "pbkdf2-sha256-600000:"))
 
 	// 2. Seed eval actors
 	resp, raw = doReq(t, http.MethodPost, h.server.URL+"/api/eval/actors", "", nil, map[string]any{
@@ -580,11 +610,28 @@ func TestOfferTimeoutEscalationAndLateAccept(t *testing.T) {
 	require.Len(t, out1.Offers, 1)
 	expiredOfferID := out1.Offers[0].OfferID
 
-	// Wait past 1s offer deadline WITHOUT running reaper yet -> late accept MUST fail with 409 OFFER_EXPIRED!
-	time.Sleep(1150 * time.Millisecond)
-	resp, raw = doReq(t, http.MethodPost, h.server.URL+"/api/riders/"+r1.ID+"/offers/"+expiredOfferID+"/accept", r1.Token, nil, nil)
-	require.Equal(t, 409, resp.StatusCode)
-	require.Contains(t, string(raw), "OFFER_EXPIRED")
+	// Start acceptance before expiry and hold the order lock across the deadline.
+	lock, err := h.pool.Begin(ctx)
+	require.NoError(t, err)
+	defer lock.Rollback(ctx)
+	_, err = lock.Exec(ctx, `SELECT id FROM orders WHERE id = $1 FOR UPDATE`, o.ID)
+	require.NoError(t, err)
+	result := make(chan *domain.AppError, 1)
+	go func() {
+		_, appErr := h.dispatch.AcceptOffer(ctx, r1.ID, expiredOfferID)
+		result <- appErr
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := lock.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting)
+		return err == nil && waiting
+	}, time.Second, 10*time.Millisecond)
+	time.Sleep(1050 * time.Millisecond)
+	require.NoError(t, lock.Commit(ctx))
+	appErr := <-result
+	require.NotNil(t, appErr)
+	require.Equal(t, 409, appErr.HTTPStatus)
+	require.Equal(t, "OFFER_EXPIRED", appErr.Code)
 
 	// Next dispatch cycle escalates to r2
 	h.dispatch.ProcessDueJobs(ctx, "test-worker", 5)
@@ -696,6 +743,32 @@ func TestOfflineRiderDetectionCancellationAndBonuses(t *testing.T) {
 	var refundCount int
 	err = h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM refunds WHERE order_id = $1 AND status = 'PENDING'`, o2.ID).Scan(&refundCount)
 	require.NoError(t, err)
+	require.Equal(t, 1, refundCount)
+
+	// A delayed provider success after customer cancellation must leave one refund obligation.
+	resp, raw = doReq(t, http.MethodPost, h.server.URL+"/api/orders", c1.Token, map[string]string{"Idempotency-Key": "cancel-before-payment"}, map[string]any{
+		"restaurant_id": rest.ID, "total": 12000,
+	})
+	require.Equal(t, 201, resp.StatusCode)
+	var late domain.Order
+	require.NoError(t, json.Unmarshal(raw, &late))
+	resp, _ = doReq(t, http.MethodPost, h.server.URL+"/api/orders/"+late.ID+"/status", c1.Token, nil, map[string]any{"status": "CANCELLED"})
+	require.Equal(t, 200, resp.StatusCode)
+	event := map[string]any{"id": "evt_late", "type": "payment.succeeded", "data": map[string]any{"order_id": late.ID, "amount": late.Total}}
+	body, err := json.Marshal(event)
+	require.NoError(t, err)
+	headers := map[string]string{"X-Signature": signPayload(testWebhookSecret, time.Now().Unix(), body)}
+	resp, raw = doReq(t, http.MethodPost, h.server.URL+"/api/payments/webhook", "", headers, event)
+	require.Equal(t, 200, resp.StatusCode, string(raw))
+	var receipt struct {
+		Order domain.Order `json:"order"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &receipt))
+	require.Equal(t, domain.StatusCancelled, receipt.Order.Status)
+	require.Equal(t, domain.PaymentRefundPending, receipt.Order.PaymentStatus)
+	resp, _ = doReq(t, http.MethodPost, h.server.URL+"/api/payments/webhook", "", headers, event)
+	require.Equal(t, 409, resp.StatusCode)
+	require.NoError(t, h.pool.QueryRow(ctx, `SELECT COUNT(*) FROM refunds WHERE order_id = $1`, late.ID).Scan(&refundCount))
 	require.Equal(t, 1, refundCount)
 
 	// Rate limit test on /api/support/ask (burst=2)

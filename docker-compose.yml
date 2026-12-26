@@ -32,7 +32,7 @@ services:
       PORT: "8080"
       DATABASE_URL: "postgres://tomato:tomato@postgres:5432/tomato?sslmode=disable"
       REDIS_URL: "redis://redis:6379/0"
-      JWT_SECRET: "${JWT_SECRET:-tomato-eval-jwt-secret-2026}"
+      JWT_SECRET: "${JWT_SECRET:?configure a private JWT_SECRET of at least 32 bytes}"
       PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}"
       EVAL_ENABLED: "${EVAL_ENABLED:-true}"
       RUN_EMBEDDED_WORKER: "true"

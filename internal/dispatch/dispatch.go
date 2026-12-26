@@ -425,12 +425,15 @@ func (s *Service) tryOfferToRider(ctx context.Context, job dueJob, cand location
 			break
 		}
 	}
-	if freeSlot == -1 {
+	if freeSlot == -1 || len(occupied) != cand.ActiveClaims {
 		return "", time.Time{}, false
 	}
 
 	offerID := uuid.NewString()
-	now := time.Now().UTC()
+	var now time.Time
+	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		return "", time.Time{}, false
+	}
 	expiresAt := now.Add(s.cfg.OfferTimeout)
 
 	_, err = tx.Exec(ctx, `
@@ -518,7 +521,7 @@ func (s *Service) SweepExpiredOffersAndRepair(ctx context.Context) (int, error) 
 		s.Wakeup()
 	}
 
-	return len(expiredOrders), nil
+	return len(expiredOrders), repairErr
 }
 
 // GetRiderOffers returns active (unexpired) offers for a rider, matching GET /api/riders/:id/offers.
@@ -567,17 +570,9 @@ func (s *Service) AcceptOffer(ctx context.Context, riderID, offerID string) (*Ac
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Lock claim first, inspect IDs, then lock order and rider consistently.
-	var claimOrderID, claimRiderID, claimStatus string
-	var slotIndex int
-	var batched, isExpired bool
-	var acceptedAt *time.Time
-	err = tx.QueryRow(ctx, `
-		SELECT order_id::text, rider_id::text, slot_index, status, batched, (expires_at <= NOW()), accepted_at
-		FROM dispatch_claims
-		WHERE id = $1
-		FOR UPDATE
-	`, offerID).Scan(&claimOrderID, &claimRiderID, &slotIndex, &claimStatus, &batched, &isExpired, &acceptedAt)
+	// Read immutable ownership before locking order, rider, and claim in that order.
+	var claimOrderID, claimRiderID string
+	err = tx.QueryRow(ctx, `SELECT order_id::text, rider_id::text FROM dispatch_claims WHERE id = $1`, offerID).Scan(&claimOrderID, &claimRiderID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, domain.NewAppError(404, "OFFER_NOT_FOUND", "offer not found")
 	} else if err != nil {
@@ -608,6 +603,18 @@ func (s *Service) AcceptOffer(ctx context.Context, riderID, offerID string) (*Ac
 		return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to lock rider")
 	}
 
+	var claimStatus string
+	var slotIndex int
+	var batched bool
+	var acceptedAt *time.Time
+	var expiresAt, now time.Time
+	if err := tx.QueryRow(ctx, `SELECT status, slot_index, batched, accepted_at, expires_at FROM dispatch_claims WHERE id = $1 FOR UPDATE`, offerID).Scan(&claimStatus, &slotIndex, &batched, &acceptedAt, &expiresAt); err != nil {
+		return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to lock offer")
+	}
+	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to check offer deadline")
+	}
+
 	// Idempotent retry of an already confirmed acceptance returns the recorded outcome.
 	if claimStatus == string(domain.ClaimAccepted) && orderRiderID != nil && *orderRiderID == riderID {
 		return &AcceptResult{
@@ -626,7 +633,7 @@ func (s *Service) AcceptOffer(ctx context.Context, riderID, offerID string) (*Ac
 	}
 
 	// Recheck expiration against database wall clock AFTER lock acquisition.
-	if isExpired {
+	if !now.Before(expiresAt) {
 		_, _ = tx.Exec(ctx,
 			`UPDATE dispatch_claims SET status = 'EXPIRED', closed_at = NOW() WHERE id = $1`,
 			offerID,
@@ -651,6 +658,14 @@ func (s *Service) AcceptOffer(ctx context.Context, riderID, offerID string) (*Ac
 		return nil, domain.NewAppError(409, "ORDER_NOT_DISPATCHABLE", "order is no longer awaiting assignment")
 	}
 
+	var online bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM rider_locations WHERE rider_id = $1 AND is_online AND last_seen_at > $2)`, riderID, now.Add(-s.cfg.RiderOfflineAfter)).Scan(&online); err != nil {
+		return nil, domain.NewAppError(500, "INTERNAL_ERROR", "failed to verify rider presence")
+	}
+	if !online {
+		return nil, domain.NewAppError(409, "RIDER_OFFLINE", "send a fresh location before accepting")
+	}
+
 	// Double-check rider capacity invariant.
 	var activeOther int
 	_ = tx.QueryRow(ctx,
@@ -661,7 +676,6 @@ func (s *Service) AcceptOffer(ctx context.Context, riderID, offerID string) (*Ac
 		return nil, domain.NewAppError(409, "CAPACITY_EXCEEDED", "rider capacity is already full")
 	}
 
-	now := time.Now().UTC()
 	if _, err := tx.Exec(ctx,
 		`UPDATE dispatch_claims SET status = 'ACCEPTED', accepted_at = $2 WHERE id = $1`,
 		offerID, now,

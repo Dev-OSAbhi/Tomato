@@ -27,9 +27,12 @@ func WriteError(c *gin.Context, err *domain.AppError) {
 
 // BindJSON strictly decodes a JSON request body and emits VALIDATION_ERROR on malformed input.
 func BindJSON(c *gin.Context, dst any) *domain.AppError {
-	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
-	if err != nil {
-		return domain.NewAppError(http.StatusBadRequest, "VALIDATION_ERROR", "failed to read request body")
+	raw, appErr := readBody(c)
+	if appErr != nil {
+		return appErr
+	}
+	if !json.Valid(raw) {
+		return domain.NewAppError(http.StatusBadRequest, "VALIDATION_ERROR", "expected one valid JSON value")
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return domain.NewAppError(http.StatusBadRequest, "VALIDATION_ERROR", "request body must not be empty")
@@ -51,4 +54,16 @@ func BindJSON(c *gin.Context, dst any) *domain.AppError {
 		}
 	}
 	return nil
+}
+
+func readBody(c *gin.Context) ([]byte, *domain.AppError) {
+	raw, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return nil, domain.NewAppError(413, "PAYLOAD_TOO_LARGE", "request body exceeds 1 MiB")
+	}
+	if err != nil {
+		return nil, domain.NewAppError(400, "VALIDATION_ERROR", "failed to read request body")
+	}
+	return raw, nil
 }

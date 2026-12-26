@@ -19,7 +19,7 @@ Designed for 50,000+ daily orders in a single city with transactional dispatch s
 - **High-Frequency Rider Locations (`internal/location`)**: Isolated `rider_locations` persistence + Redis GEO (`riders:geo`), out-of-order timestamp rejection, 5 km nearest-rider search, and a background sweeper marking riders silent for >60 seconds offline.
 - **Concurrent-Safe Async Dispatch (`internal/dispatch`)**:
   - `READY` transitions atomically enqueue `dispatch_jobs` and notify workers via PostgreSQL `LISTEN/NOTIFY` (`never` inside the HTTP handler).
-  - `FOR UPDATE SKIP LOCKED` worker leases, 30-second offer TTL, post-lock DB `NOW()` deadline checks (`409 OFFER_EXPIRED`), and automatic next-rider escalation.
+  - `FOR UPDATE SKIP LOCKED` worker leases, 30-second offer TTL, post-lock DB `clock_timestamp()` deadline checks (`409 OFFER_EXPIRED`), and automatic next-rider escalation.
   - Database partial unique indexes (`uq_live_claim_per_order`, `uq_live_claim_per_rider_slot`) make double assignment and over-capacity writes structurally impossible.
 - **Realtime SSE Tracking & ETA (`internal/tracking`)**: `GET /api/orders/:id/track` delivers an immediate authorized `snapshot`, supports `Last-Event-ID` replay, streams live `rider_location` and `status_update` events with recalculated ETA, and marks `STALE_SIGNAL` when a rider goes silent >60s.
 - **Grounded AI Support & Ops (`internal/support`)**: `POST /api/support/ask` and `GET /api/ops/delays` answer order status and delay-reason queries strictly through read-only DB tool calls (with optional OpenAI-compatible LLM tool-calling and a deterministic fallback).
@@ -63,6 +63,7 @@ Designed for 50,000+ daily orders in a single city with transactional dispatch s
 ### 1. Run with Docker Compose
 
 ```bash
+export JWT_SECRET="$(openssl rand -hex 32)"  # persist privately for subsequent restarts
 docker compose up -d --build
 ```
 
@@ -77,6 +78,7 @@ Services started:
 ```bash
 export DATABASE_URL="postgres://tomato:tomato@localhost:5432/tomato?sslmode=disable"
 export REDIS_URL="redis://localhost:6379/0"   # optional
+export JWT_SECRET="$(openssl rand -hex 32)"
 export EVAL_ENABLED="true"
 export PAYMENT_WEBHOOK_SECRET="whsec_aiopen_r2_test"
 
@@ -92,10 +94,10 @@ go run ./cmd/server
 | `PORT` | `8080` | HTTP server port |
 | `DATABASE_URL` | `postgres://tomato:tomato@localhost:5432/tomato?sslmode=disable` | PostgreSQL connection string |
 | `REDIS_URL` | *(empty — PG fallback)* | Redis URL for `riders:geo` cache |
-| `JWT_SECRET` | `tomato-dev-jwt-secret-change-in-prod` | HS256 signing secret |
-| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | HMAC-SHA256 webhook verification secret |
+| `JWT_SECRET` | required (32+ bytes) | HS256 signing secret |
+| `PAYMENT_WEBHOOK_SECRET` | required (evaluation Compose supplies `whsec_aiopen_r2_test`) | HMAC-SHA256 webhook verification secret |
 | `WEBHOOK_TOLERANCE_SECONDS` | `300` | Allowed webhook timestamp skew (seconds) |
-| `EVAL_ENABLED` | `true` | Enables `POST /api/eval/actors` test hook |
+| `EVAL_ENABLED` | `false` (evaluation Compose enables it) | Enables `POST /api/eval/actors` test hook |
 | `RUN_EMBEDDED_WORKER` | `true` | Runs async dispatch worker inside `tomato-server` |
 | `DISPATCH_WORKERS` | `4` | Concurrent dispatch worker goroutines per process |
 | `DISPATCH_POLL_INTERVAL_MS` | `200` | Idle job polling interval (ms) |

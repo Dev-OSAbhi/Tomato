@@ -32,10 +32,9 @@ type subscriber struct {
 
 // Hub fans out committed order updates and rider locations to connected SSE clients.
 type Hub struct {
-	mu      sync.RWMutex
-	subs    map[string]map[uint64]*subscriber
-	nextID  atomic.Uint64
-	eventID atomic.Uint64
+	mu     sync.RWMutex
+	subs   map[string]map[uint64]*subscriber
+	nextID atomic.Uint64
 }
 
 // NewHub initializes a realtime SSE tracking hub.
@@ -81,10 +80,14 @@ func (h *Hub) PublishOrderEvent(orderID string, version int64, eventType string,
 		return
 	}
 	ev := SSEEvent{
-		ID:      fmt.Sprintf("%d", h.eventID.Add(1)),
+
 		Event:   eventType,
 		Data:    string(b),
 		Version: version,
+	}
+
+	if eventType == "status_update" && version > 0 {
+		ev.ID = strconv.FormatInt(version, 10)
 	}
 
 	h.mu.RLock()
@@ -129,6 +132,10 @@ func StreamOrderHandler(hub *Hub, orderSvc *orders.Service, pool *pgxpool.Pool) 
 		actor := auth.CurrentActor(c)
 		orderID := c.Param("id")
 
+		// Subscribe BEFORE reading snapshot so no transition between snapshot and stream is missed.
+		ch, unsubscribe := hub.Subscribe(orderID)
+		defer unsubscribe()
+
 		order, appErr := orderSvc.AuthorizeAndGetOrder(c.Request.Context(), actor, orderID)
 		if appErr != nil {
 			c.JSON(appErr.HTTPStatus, domain.ErrorResponse{
@@ -140,10 +147,6 @@ func StreamOrderHandler(hub *Hub, orderSvc *orders.Service, pool *pgxpool.Pool) 
 			})
 			return
 		}
-
-		// Subscribe BEFORE reading snapshot so no transition between snapshot and stream is missed.
-		ch, unsubscribe := hub.Subscribe(orderID)
-		defer unsubscribe()
 
 		w := c.Writer
 		flusher, ok := w.(http.Flusher)
@@ -164,12 +167,12 @@ func StreamOrderHandler(hub *Hub, orderSvc *orders.Service, pool *pgxpool.Pool) 
 		lastIDHeader := c.GetHeader("Last-Event-ID")
 		if lastIDHeader != "" && pool != nil {
 			if lastSeq, err := strconv.ParseInt(lastIDHeader, 10, 64); err == nil && lastSeq > 0 {
-				replayMissedEvents(c.Request.Context(), w, flusher, pool, orderID, lastSeq)
+				replayMissedEvents(c.Request.Context(), w, flusher, pool, orderID, lastSeq, order.Version)
 			}
 		}
 
 		snapPayload, _ := json.Marshal(buildSnapshotPayload(order))
-		writeSSEFrame(w, fmt.Sprintf("snap-%d", order.Version), "snapshot", string(snapPayload))
+		writeSSEFrame(w, strconv.FormatInt(order.Version, 10), "snapshot", string(snapPayload))
 		flusher.Flush()
 
 		keepalive := time.NewTicker(15 * time.Second)
@@ -184,10 +187,10 @@ func StreamOrderHandler(hub *Hub, orderSvc *orders.Service, pool *pgxpool.Pool) 
 				return
 			case ev := <-ch:
 				// Coalesce/suppress older status versions while always allowing fresh GPS updates.
-				if ev.Event == "status_update" && ev.Version < lastSentVersion {
+				if ev.Version > 0 && ev.Version < lastSentVersion {
 					continue
 				}
-				if ev.Version > lastSentVersion {
+				if ev.Event == "status_update" && ev.Version > lastSentVersion {
 					lastSentVersion = ev.Version
 				}
 				writeSSEFrame(w, ev.ID, ev.Event, ev.Data)
@@ -218,14 +221,14 @@ func buildSnapshotPayload(o *domain.Order) map[string]any {
 	return m
 }
 
-func replayMissedEvents(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, pool *pgxpool.Pool, orderID string, afterSeq int64) {
+func replayMissedEvents(ctx context.Context, w http.ResponseWriter, flusher http.Flusher, pool *pgxpool.Pool, orderID string, afterSeq, throughVersion int64) {
 	rows, err := pool.Query(ctx, `
-		SELECT id, event_type, payload
+		SELECT order_version, event_type, payload
 		FROM order_events
-		WHERE order_id = $1 AND id > $2
-		ORDER BY id ASC
+		WHERE order_id = $1 AND order_version > $2 AND order_version <= $3
+		ORDER BY order_version ASC
 		LIMIT 50
-	`, orderID, afterSeq)
+	`, orderID, afterSeq, throughVersion)
 	if err != nil {
 		return
 	}
