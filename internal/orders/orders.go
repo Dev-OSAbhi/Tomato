@@ -77,10 +77,13 @@ func (s *Service) SetHooks(pub EventPublisher, disp DispatchNotifier, locs Locat
 
 // CreateOrderRequest defines the payload for POST /api/orders.
 type CreateOrderRequest struct {
-	RestaurantID string             `json:"restaurant_id"`
-	Items        []domain.OrderItem `json:"items"`
-	Total        int64              `json:"total"`
-	Dropoff      *domain.GeoPoint   `json:"dropoff"`
+	RestaurantID     string             `json:"restaurant_id"`
+	Items            []domain.OrderItem `json:"items"`
+	Total            int64              `json:"total"`
+	Amount           int64              `json:"amount,omitempty"`
+	Dropoff          *domain.GeoPoint   `json:"dropoff"`
+	DeliveryLocation *domain.GeoPoint   `json:"delivery_location,omitempty"`
+	DeliveryAddress  *domain.GeoPoint   `json:"delivery_address,omitempty"`
 }
 
 // CreateOrder creates an order idempotently using (actor_id, Idempotency-Key).
@@ -97,17 +100,31 @@ func (s *Service) CreateOrder(
 		return nil, 0, false, domain.NewAppError(400, "VALIDATION_ERROR", "restaurant_id must be a valid UUID")
 	}
 
+	if req.Dropoff == nil {
+		if req.DeliveryLocation != nil {
+			req.Dropoff = req.DeliveryLocation
+		} else if req.DeliveryAddress != nil {
+			req.Dropoff = req.DeliveryAddress
+		}
+	}
+
 	var computedTotal int64
-	for i, it := range req.Items {
-		if it.Quantity <= 0 {
+	for i := range req.Items {
+		if req.Items[i].Quantity < 0 {
 			return nil, 0, false, domain.NewAppError(400, "VALIDATION_ERROR", fmt.Sprintf("items[%d].quantity must be > 0", i))
 		}
-		if it.UnitPrice < 0 {
+		if req.Items[i].Quantity == 0 {
+			req.Items[i].Quantity = 1
+		}
+		if req.Items[i].UnitPrice < 0 {
 			return nil, 0, false, domain.NewAppError(400, "VALIDATION_ERROR", fmt.Sprintf("items[%d].unit_price must be >= 0", i))
 		}
-		computedTotal += int64(it.Quantity) * it.UnitPrice
+		computedTotal += int64(req.Items[i].Quantity) * req.Items[i].UnitPrice
 	}
 	total := req.Total
+	if total == 0 && req.Amount > 0 {
+		total = req.Amount
+	}
 	if total == 0 && computedTotal > 0 {
 		total = computedTotal
 	}
@@ -293,7 +310,11 @@ func (s *Service) TransitionStatus(
 	if _, err := uuid.Parse(orderID); err != nil {
 		return nil, domain.NewAppError(400, "VALIDATION_ERROR", "invalid order id")
 	}
-	target := domain.OrderStatus(strings.ToUpper(strings.TrimSpace(targetStr)))
+	normalized := strings.ToUpper(strings.TrimSpace(targetStr))
+	if normalized == "CANCELED" {
+		normalized = string(domain.StatusCancelled)
+	}
+	target := domain.OrderStatus(normalized)
 	if !domain.ValidStatus(string(target)) {
 		return nil, domain.NewAppError(400, "VALIDATION_ERROR", "invalid target status")
 	}

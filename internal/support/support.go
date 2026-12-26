@@ -23,6 +23,7 @@ import (
 type AskRequest struct {
 	OrderID  string `json:"order_id,omitempty"`
 	Question string `json:"question"`
+	Query    string `json:"query,omitempty"`
 }
 
 // ToolCallTrace records a server-executed read-only tool invocation and its real result.
@@ -80,6 +81,9 @@ func NewService(pool *pgxpool.Pool, cfg config.Config, ordersSvc *orders.Service
 
 // Ask answers "where is my order?" and "why is it late?" strictly through read-only DB tool calls.
 func (s *Service) Ask(ctx context.Context, actor *auth.Actor, req AskRequest) (*AskResponse, *domain.AppError) {
+	if strings.TrimSpace(req.Question) == "" {
+		req.Question = strings.TrimSpace(req.Query)
+	}
 	if strings.TrimSpace(req.Question) == "" {
 		return nil, domain.NewAppError(400, "VALIDATION_ERROR", "question is required")
 	}
