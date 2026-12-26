@@ -1,0 +1,74 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: tomato
+      POSTGRES_DB: tomato
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato -d tomato"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    command: ["tomato-server"]
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "postgres://tomato:tomato@postgres:5432/tomato?sslmode=disable"
+      REDIS_URL: "redis://redis:6379/0"
+      JWT_SECRET: "${JWT_SECRET:-tomato-eval-jwt-secret-2026}"
+      PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}"
+      EVAL_ENABLED: "${EVAL_ENABLED:-true}"
+      RUN_EMBEDDED_WORKER: "true"
+      DISPATCH_WORKERS: "4"
+      OFFER_TIMEOUT_SECONDS: "30"
+      RIDER_OFFLINE_SECONDS: "60"
+      DISPATCH_RADIUS_KM: "5.0"
+      BATCHING_ENABLED: "true"
+      SURGE_ENABLED: "true"
+      RATE_LIMIT_ENABLED: "true"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["tomato-worker"]
+    environment:
+      DATABASE_URL: "postgres://tomato:tomato@postgres:5432/tomato?sslmode=disable"
+      REDIS_URL: "redis://redis:6379/0"
+      DISPATCH_WORKERS: "4"
+      OFFER_TIMEOUT_SECONDS: "30"
+      RIDER_OFFLINE_SECONDS: "60"
+      DISPATCH_RADIUS_KM: "5.0"
+      BATCHING_ENABLED: "true"
+      SURGE_ENABLED: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata:
