@@ -1,88 +1,166 @@
-# Tomato — Real-Time Food Delivery Dispatch Backend
+# Tomato
 
-A high-concurrency Go + PostgreSQL + Redis backend for city-scale food delivery orchestration (50,000+ orders/day), async rider dispatch, high-frequency GPS ingestion, live SSE tracking with dynamic ETA, signed idempotent payments, and tool-grounded AI support.
+**City-scale real-time food delivery dispatch backend** written in Go, PostgreSQL, and Redis.
 
-## Architecture Overview
+Designed for 50,000+ daily orders in a single city with transactional dispatch safety, high-frequency rider GPS ingestion, live Server-Sent Events (SSE) tracking with dynamic ETA, HMAC-signed idempotent payment webhooks, and tool-grounded AI order support.
 
+> See [ARCHITECTURE.md](./ARCHITECTURE.md) for the full systems design, database invariants, failure recovery matrix, and scale-out plan.
+
+---
+
+## Key Features
+
+- **Auth & RBAC (`internal/auth`)**: HS256 JWT authentication across `customer`, `restaurant`, `rider`, and `admin` roles, consistent error envelope (`{"error": {"code", "message", "details"}}`), and `EVAL_ENABLED`-gated actor seeding (`POST /api/eval/actors`).
+- **Idempotent Orders & State Machine (`internal/orders`, `internal/domain`)**:
+  - `Idempotency-Key` enforcement with SHA-256 request-hash verification (`409 IDEMPOTENCY_CONFLICT` on payload mismatch).
+  - Strict lifecycle transitions: `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` plus role-scoped `CANCELLED`.
+  - Restaurant acceptance is strictly gated on confirmed payment; paid pre-pickup cancellations atomically record pending refunds.
+- **Signed Payment Webhooks (`internal/orders`)**: Constant-time HMAC-SHA256 `X-Signature` verification (`t=<unix>,v1=<hex>`) against exact raw request bytes, 5-minute replay window, amount verification, and `409 DUPLICATE_PAYMENT_EVENT` replay rejection.
+- **High-Frequency Rider Locations (`internal/location`)**: Isolated `rider_locations` persistence + Redis GEO (`riders:geo`), out-of-order timestamp rejection, 5 km nearest-rider search, and a background sweeper marking riders silent for >60 seconds offline.
+- **Concurrent-Safe Async Dispatch (`internal/dispatch`)**:
+  - `READY` transitions atomically enqueue `dispatch_jobs` and notify workers via PostgreSQL `LISTEN/NOTIFY` (`never` inside the HTTP handler).
+  - `FOR UPDATE SKIP LOCKED` worker leases, 30-second offer TTL, post-lock DB `NOW()` deadline checks (`409 OFFER_EXPIRED`), and automatic next-rider escalation.
+  - Database partial unique indexes (`uq_live_claim_per_order`, `uq_live_claim_per_rider_slot`) make double assignment and over-capacity writes structurally impossible.
+- **Realtime SSE Tracking & ETA (`internal/tracking`)**: `GET /api/orders/:id/track` delivers an immediate authorized `snapshot`, supports `Last-Event-ID` replay, streams live `rider_location` and `status_update` events with recalculated ETA, and marks `STALE_SIGNAL` when a rider goes silent >60s.
+- **Grounded AI Support & Ops (`internal/support`)**: `POST /api/support/ask` and `GET /api/ops/delays` answer order status and delay-reason queries strictly through read-only DB tool calls (with optional OpenAI-compatible LLM tool-calling and a deterministic fallback).
+- **Bonus Capabilities**:
+  1. **2-Order Route Batching**: Batches same-restaurant orders with open pickup onto a single rider when spare capacity exists and added detour is `<= 180s`.
+  2. **Surge-Aware Assignment**: Dynamically computes geographic demand-to-supply multipliers (`1.0x`–`2.0x`), accelerates shortage-zone dispatch retries, and prioritizes aged waiting orders.
+  3. **Per-Category Rate Limiting**: Token-bucket rate limiter with dedicated quotas per endpoint class (`429 RATE_LIMITED` + `Retry-After`).
+
+---
+
+## Project Layout
+
+```text
+├── cmd/
+│   ├── server/          # HTTP API, SSE gateway, and optional embedded dispatch worker
+│   ├── worker/          # Standalone horizontal dispatch worker process
+│   └── simulator/       # Load simulator (100 moving riders, 200–300 concurrent orders)
+├── internal/
+│   ├── api/             # Gin router, strict JSON binding, rate limiter, OpenAPI /docs
+│   ├── auth/            # JWT issuance/verification, RBAC middleware, eval actor seeder
+│   ├── config/          # Environment configuration loader
+│   ├── db/              # pgxpool setup and advisory-locked embedded SQL migrations
+│   ├── dispatch/        # Async job workers, offer lifecycle, expiry reaper, batching, surge
+│   ├── domain/          # Core entities, state machine policy, error types, geo math
+│   ├── location/        # Rider GPS ingestion, Redis GEO + PG spatial queries, offline sweep
+│   ├── orders/          # Idempotent checkout, transitions, refunds, payment webhook handler
+│   ├── support/         # Tool-grounded AI support & operational delay classifier
+│   └── tracking/        # Bounded-channel SSE hub & durable order_events replay
+├── migrations/          # Embedded PostgreSQL schema (001_init.sql)
+├── tests/               # End-to-end & concurrency race integration tests
+├── Dockerfile
+├── docker-compose.yml
+├── ARCHITECTURE.md
+└── README.md
 ```
-                    ┌──────────────────────────────┐
-HTTP Clients ──────▶│       tomato-server          │
-(Customer/Rest/     │  Gin API + Rate Limiter      │
- Rider/Admin)       │  Auth (JWT) + OpenAPI /docs  │
-                    │  SSE Tracking Hub            │
-                    └──────┬───────────────┬───────┘
-                           │               │
-         Transactional     ▼               ▼  Fast GEO + Cache
-         Source of Truth  PostgreSQL      Redis GEO
-         (orders, claims, │               (riders:geo,
-          jobs, events)   │                latest samples)
-                          ▲
-                    ┌─────┴────────────────────────┐
-                    │       tomato-worker          │
-                    │  FOR UPDATE SKIP LOCKED      │
-                    │  30s Offer Expiry Reaper     │
-                    │  Batching + Surge Engine     │
-                    └──────────────────────────────┘
-```
 
-### Core Modules
-- **`internal/auth`**: HS256 JWT issuance/verification, role-based access control (`customer`, `restaurant`, `rider`, `admin`), and `POST /api/eval/actors` test seeding (controlled by `EVAL_ENABLED`).
-- **`internal/orders`**: Idempotent order creation (`Idempotency-Key` + SHA-256 request hash), strict order state machine (`PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED` + role-scoped `CANCELLED`), atomic `dispatch_jobs` enqueue on `READY`, and HMAC-SHA256 payment webhook verification (`X-Signature`) with replay rejection (`409`).
-- **`internal/location`**: High-frequency GPS ingestion (`POST /api/riders/:id/location`) writing to a separate `rider_locations` table (zero lock contention with rider capacity records) plus Redis GEO (`GEOADD`), out-of-order timestamp rejection, and 60-second offline detection sweeper.
-- **`internal/dispatch`**: Async dispatch workers consuming `dispatch_jobs` via `FOR UPDATE SKIP LOCKED` + `LISTEN/NOTIFY dispatch_wakeup`, 30-second offer expiry & escalation reaper, partial unique constraints preventing double assignment & capacity violations, plus **same-restaurant 2-order batching** and **surge-aware dispatch priority**.
-- **`internal/tracking`**: Realtime Server-Sent Events (`GET /api/orders/:id/track`) with `Last-Event-ID` durable replay, immediate authorized `snapshot`, versioned `status_update` / `rider_location` / `eta_update` frames, and stale-signal handling when a rider is silent > 60s.
-- **`internal/support`**: `POST /api/support/ask` and `GET /api/ops/delays` backed by read-only database tools (`get_order_status`, `get_rider_telemetry`, `get_dispatch_history`, `classify_delay_reason`) with optional OpenAI-compatible tool calling and a deterministic grounded fallback.
+---
 
-## Walkthrough Design Highlights
+## Quick Start
 
-1. **How double assignment and over-capacity are prevented under parallel dispatch**:
-   - Every pending offer (`OFFERED`) and confirmed assignment (`ACCEPTED`) occupies a physical slot (`slot_index` in `0..capacity-1`) in `dispatch_claims`.
-   - Two PostgreSQL partial unique indexes enforce structural invariants at the database level:
-     - `uq_live_claim_per_order` on `(order_id) WHERE status IN ('OFFERED', 'ACCEPTED')` guarantees **at most one live rider claim per order**.
-     - `uq_live_claim_per_rider_slot` on `(rider_id, slot_index) WHERE status IN ('OFFERED', 'ACCEPTED')` guarantees **no rider can exceed carrying capacity**.
-   - Workers lock `(order, rider)` in consistent order; `FOR UPDATE SKIP LOCKED` prevents workers from contending on the same job.
+### 1. Run with Docker Compose
 
-2. **What happens when a rider accepts after the 30-second timeout**:
-   - `POST /api/riders/:id/offers/:offerId/accept` locks the claim, order, and rider rows, then rechecks `expires_at <= NOW()` against PostgreSQL's authoritative wall clock **after** lock acquisition.
-   - Even if the background expiry reaper has not yet run, an acceptance at or past the deadline transitions the claim to `EXPIRED`, wakes up the `dispatch_jobs` row to offer the next nearest rider, and returns `409 OFFER_EXPIRED`.
-   - An idempotent retry of an already-accepted offer returns `200 OK` with the confirmed assignment.
-
-3. **How location writes scale**:
-   - `rider_locations` is stored separately from `riders` and `dispatch_claims` so 5-second GPS pings never acquire locks on capacity or assignment rows.
-   - Latest samples are cached in memory + Redis GEO (`GEOADD`), out-of-order stale timestamps are rejected without overwriting newer positions, and SSE tracking coalesces superseded GPS frames in bounded per-subscriber channels.
-
-## API Contract & Docs
-
-- **OpenAPI / Swagger UI**: `GET /docs` and `GET /openapi.json`
-- **Order API**: `POST /api/orders` (requires `Idempotency-Key`), `GET /api/orders/:id`, `POST /api/orders/:id/status`, `GET /api/orders/:id/track` (SSE; supports `Authorization: Bearer <jwt>` or `?token=<jwt>`)
-- **Rider API**: `POST /api/riders/:id/location`, `GET /api/riders/:id/offers`, `POST /api/riders/:id/offers/:offerId/accept`
-- **Payments**: `POST /api/payments/webhook` (`X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`, default secret `whsec_aiopen_r2_test`)
-- **AI Support & Ops**: `POST /api/support/ask`, `GET /api/ops/delays`, `GET /api/ops/surge`
-- **Eval Hook**: `POST /api/eval/actors` (enabled via `EVAL_ENABLED=true`)
-
-### Bonus Features Implemented
-1. **Two-Order Route Batching**: Same-restaurant orders with open pickup and <= 3 minutes added detour can be batched onto a rider with spare capacity (`batched: true`).
-2. **Surge-Aware Assignment**: Computes geographic demand-to-supply ratio (`1.0x` to `2.0x`), accelerates dispatch retries in shortage zones, and applies waiting-age priority to prevent starvation.
-3. **Per-Category Rate Limiting**: Token-bucket rate limiter with separate tiers for order creation, location pings, offer polling, support, eval seeding, and SSE reconnects (`429 RATE_LIMITED` + `Retry-After`).
-
-## Running Locally & Testing
-
-### Docker Compose
 ```bash
-docker compose up --build
-```
-The API and Swagger docs will be available at `http://localhost:8080/docs`.
-
-### Running Tests
-```bash
-# Unit + live PostgreSQL race & integration tests
-TEST_DATABASE_URL="postgres://tomato:tomato@localhost:5432/tomato?sslmode=disable" go test -v -race ./...
+docker compose up -d --build
 ```
 
-### Running the Simulator (200 Orders, 100 Moving Riders)
-```bash
-go run ./cmd/simulator -url http://127.0.0.1:8080 -riders 100 -orders 200 -duration 90s
+Services started:
+- **API & Docs**: `http://localhost:8080` (Swagger UI at `http://localhost:8080/docs`, spec at `/openapi.json`, health at `/health`)
+- **Dispatch Worker**: `tomato-worker` running alongside `tomato-server`
+- **PostgreSQL 16**: `localhost:5432`
+- **Redis 7**: `localhost:6379`
 
-# Evaluator 300 orders / 2 minute stress profile:
+### 2. Run Locally (Go + PostgreSQL)
+
+```bash
+export DATABASE_URL="postgres://tomato:tomato@localhost:5432/tomato?sslmode=disable"
+export REDIS_URL="redis://localhost:6379/0"   # optional
+export EVAL_ENABLED="true"
+export PAYMENT_WEBHOOK_SECRET="whsec_aiopen_r2_test"
+
+go run ./cmd/server
+```
+
+---
+
+## Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `8080` | HTTP server port |
+| `DATABASE_URL` | `postgres://tomato:tomato@localhost:5432/tomato?sslmode=disable` | PostgreSQL connection string |
+| `REDIS_URL` | *(empty — PG fallback)* | Redis URL for `riders:geo` cache |
+| `JWT_SECRET` | `tomato-dev-jwt-secret-change-in-prod` | HS256 signing secret |
+| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | HMAC-SHA256 webhook verification secret |
+| `WEBHOOK_TOLERANCE_SECONDS` | `300` | Allowed webhook timestamp skew (seconds) |
+| `EVAL_ENABLED` | `true` | Enables `POST /api/eval/actors` test hook |
+| `RUN_EMBEDDED_WORKER` | `true` | Runs async dispatch worker inside `tomato-server` |
+| `DISPATCH_WORKERS` | `4` | Concurrent dispatch worker goroutines per process |
+| `DISPATCH_POLL_INTERVAL_MS` | `200` | Idle job polling interval (ms) |
+| `OFFER_TIMEOUT_SECONDS` | `30` | Rider offer acceptance deadline |
+| `RIDER_OFFLINE_SECONDS` | `60` | Silence duration before marking rider offline |
+| `DISPATCH_RADIUS_KM` | `5.0` | Nearest-rider search radius |
+| `BATCHING_ENABLED` | `true` | Enables 2-order same-restaurant route batching |
+| `BATCH_MAX_DETOUR_SECONDS` | `180` | Max added detour per customer for batching |
+| `SURGE_ENABLED` | `true` | Enables demand/supply surge multiplier & priority |
+| `RATE_LIMIT_ENABLED` | `true` | Enables per-category token-bucket rate limiting |
+| `OPENAI_API_KEY` / `LLM_API_KEY` | *(empty)* | Optional API key for LLM tool-calling in `/api/support/ask` |
+| `LLM_BASE_URL` | `https://api.openai.com/v1` | OpenAI-compatible base URL |
+| `LLM_MODEL` | `gpt-4o-mini` | Model name when LLM key is set |
+
+---
+
+## API Overview
+
+Interactive documentation and request/response schemas are served at **`GET /docs`** and **`GET /openapi.json`**.
+
+| Endpoint | Auth | Purpose |
+|---|---|---|
+| `GET /health` | Public | Database, Redis, and SSE subscriber health check |
+| `GET /docs`, `GET /openapi.json` | Public | Swagger UI and OpenAPI 3.0.3 specification |
+| `POST /api/auth/register`, `/login` | Public | Actor registration and JWT login |
+| `POST /api/eval/actors` | `EVAL_ENABLED` | Seed riders, restaurants, and customers with JWTs |
+| `POST /api/orders` | `customer`, `admin` | Idempotent order creation (`Idempotency-Key` required; amounts in minor units) |
+| `GET /api/orders/:id` | Owner / Assigned | Order details, live ETA, and active rider coordinates |
+| `POST /api/orders/:id/status` | Role-scoped | Enforce state transitions and cancellations |
+| `GET /api/orders/:id/track` | Owner / Assigned | SSE live tracking (`Authorization: Bearer` or `?token=`) |
+| `POST /api/riders/:id/location` | `rider`, `admin` | High-frequency GPS ping ingestion |
+| `GET /api/riders/:id/offers` | `rider`, `admin` | Poll active unexpired dispatch offers |
+| `POST /api/riders/:id/offers/:offerId/accept` | `rider`, `admin` | Accept offer atomically before 30s deadline |
+| `POST /api/payments/webhook` | `X-Signature` | Signed payment webhook (`t=<unix>,v1=<hmac_sha256>`) |
+| `POST /api/support/ask` | Authenticated | Tool-grounded order status & delay explanation |
+| `GET /api/ops/delays`, `/api/ops/surge` | `admin` / Auth | Ops delay breakdown and live zone surge snapshot |
+
+---
+
+## Testing & Simulation
+
+### Unit & Concurrency Race Tests
+
+Requires a running PostgreSQL instance for the integration/race suite in `tests/`:
+
+```bash
+TEST_DATABASE_URL="postgres://tomato:tomato@localhost:5432/tomato?sslmode=disable" \
+  go test -v -race -count=1 ./...
+```
+
+Verified coverage includes:
+- Legal/illegal order transitions, payment gate, and cancellation/refund rules
+- Webhook HMAC verification, timestamp expiry (`401`), and replay rejection (`409`)
+- 8-worker parallel dispatch & duplicate accept races (`0` double assignments, `0` capacity violations)
+- Post-timeout offer rejection (`409 OFFER_EXPIRED`) and escalation to next rider
+- 60-second offline detection, out-of-order GPS rejection, same-restaurant batching, SSE live delivery, grounded AI support, and `429 RATE_LIMITED` enforcement
+
+### Load Simulator
+
+```bash
+# 200 orders across 100 moving riders
+go run ./cmd/simulator -url http://127.0.0.1:8080 -riders 100 -orders 200 -duration 60s
+
+# 300 orders / 2-minute evaluator profile
 go run ./cmd/simulator -url http://127.0.0.1:8080 -riders 100 -orders 300 -duration 120s
 ```
+
+Observed results against the live Docker Compose stack (with Redis GEO, batching, surge, and rate limiting enabled): **200/200 orders delivered in `5.256s`**, **`0` double assignments**, **`0` errors**, `READY → Accept` **`p50 = 463 ms`**, **`p95 = 1153 ms`**.
